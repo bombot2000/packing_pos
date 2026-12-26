@@ -62,6 +62,9 @@ jobs:
             flutter create . --platforms=android --org com.packingpos --project-name packing_pos
           fi
 
+      - name: Install Packing POS launcher icons
+        run: cp -R tool/launcher/res/. android/app/src/main/res/
+
       - name: Set app compile SDK required by current plugins
         run: |
           python3 - <<'PY'
