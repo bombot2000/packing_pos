@@ -30,6 +30,69 @@ void main() {
     return (await repository.listReceipts(limit: 1)).single;
   }
 
+  test('diskon penuh melunasi nota baru dan edit tanpa pembayaran', () async {
+    const jobs = [PackingTransactionDraft(
+      lengthCm: 1, widthCm: 1, heightCm: 1,
+      calculationSnapshot: {}, sellingPrice: 50000,
+    )];
+    final no = await repository.saveReceipt(jobs, discountAmount: 50000);
+    final first = (await repository.findReceiptByNo(no))!['id'] as int;
+    final second = (await createReceipt())['id'] as int;
+    await repository.updateUnpaidReceipt(second, jobs, discountAmount: 50000);
+
+    Future<void> verify() async {
+      for (final id in [first, second]) {
+        final receipt = (await repository.findReceiptById(id))!;
+        expect(receipt['status'], 'completed');
+        expect(receipt['total_amount'], 0);
+        expect((await repository.jobsForReceipt(id)).single['status'], 'completed');
+        expect(await repository.receiptPaymentsFor(id), isEmpty);
+      }
+    }
+    await verify();
+    await database.update('packing_receipts', {'status': 'open'});
+    await database.update('packing_transactions', {'status': 'open'});
+    final backup = await repository.exportBackup();
+    await PackingDatabase.instance.upgradeForTesting(database, 9, 10);
+    await verify();
+    await repository.restoreBackup(backup);
+    await verify();
+  });
+
+  test('DP migrasi dicocokkan satu per satu dan pelunasan bisa dipulihkan', () async {
+    final id = (await createReceipt())['id'] as int;
+    final job = (await repository.jobsForReceipt(id)).single;
+    final payment = {
+      'amount': 20000, 'payment_method': 'cash', 'created_at': job['created_at'],
+    };
+    for (var i = 0; i < 2; i++) {
+      await database.insert('transaction_payments', {...payment, 'transaction_id': job['id']});
+    }
+    await database.update('packing_transactions', {'paid_amount': 40000});
+    await database.insert('receipt_payments', {...payment, 'receipt_id': id});
+    await database.update('packing_receipts', {'paid_amount': 20000});
+    await expectLater(repository.addReceiptPayment(
+      receiptId: id, amount: 60000, paymentMethod: 'transfer',
+    ), throwsStateError);
+    await database.insert('receipt_payments', {...payment, 'receipt_id': id});
+    await database.update('packing_receipts', {'paid_amount': 40000});
+    await repository.addReceiptPayment(
+      receiptId: id, amount: 60000, paymentMethod: 'transfer',
+    );
+    await repository.restoreBackup(await repository.exportBackup());
+    expect((await repository.findReceiptById(id))!['status'], 'completed');
+    final payments = await repository.receiptPaymentsFor(id);
+    expect(payments, hasLength(3));
+    for (final row in payments) {
+      await repository.addReceiptRefund(
+        receiptId: id, receiptPaymentId: row['id'] as int,
+        amount: row['amount'] as int, refundMethod: 'cash', reason: 'Batal',
+      );
+    }
+    await repository.cancelReceipt(receiptId: id, reason: 'Refund penuh');
+    expect((await repository.findReceiptById(id))!['status'], 'cancelled');
+  });
+
   group('qty dan diskon nota', () {
     test('mengalikan harga satuan dengan qty lalu mengurangi diskon nota', () async {
       final receiptNo = await repository.saveReceipt(

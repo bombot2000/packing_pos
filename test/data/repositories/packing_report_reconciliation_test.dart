@@ -114,7 +114,16 @@ void main() {
     final methods = (report['payment_methods'] as List)
         .map((row) => Map<String, Object?>.from(row as Map));
     final byMethod = {for (final row in methods) row['payment_method']: row['amount']};
-    expect(byMethod['cash'], 40000);
-    expect(byMethod['transfer'], -10000);
+    expect(byMethod['cash'], totals['cash_received_total']);
+    expect(byMethod['transfer'], totals['non_cash_received_total']);
+
+    // Move the cancelled receipt's payment to a different reporting day.
+    await database.update('receipt_payments', {'created_at': '2020-01-01T12:00:00.000Z'},
+        where: 'receipt_id = ?', whereArgs: [cancelledId]);
+    final previous = await repository.reportSummary(
+      startDate: DateTime.utc(2020), endDate: DateTime.utc(2020, 1, 2),
+    );
+    expect((previous['totals'] as Map)['paid_total'], 5000);
+    expect((previous['payment_methods'] as List).single['amount'], 5000);
   });
 }

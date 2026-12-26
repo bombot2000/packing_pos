@@ -14,7 +14,7 @@ class PackingDatabase {
     return instance;
   }
   static final PackingDatabase instance = PackingDatabase._();
-  static const int schemaVersion = 9;
+  static const int schemaVersion = 10;
   Database? _database;
 
   Future<Database> get database async {
@@ -169,6 +169,21 @@ class PackingDatabase {
     if (oldVersion < 7) await _createCashTables(db);
     if (oldVersion < 8) await _createRefundTables(db);
     if (oldVersion < 9) await _createCashSessionEvents(db);
+    if (oldVersion < 10) await completeZeroBalanceReceipts(db);
+  }
+
+  static Future<void> completeZeroBalanceReceipts(DatabaseExecutor db) async {
+    await db.execute('''
+      UPDATE packing_transactions SET status = 'completed'
+      WHERE status = 'open' AND receipt_id IN (
+        SELECT id FROM packing_receipts
+        WHERE total_amount = 0 AND paid_amount = 0 AND status != 'cancelled'
+      )
+    ''');
+    await db.execute('''
+      UPDATE packing_receipts SET status = 'completed'
+      WHERE total_amount = 0 AND paid_amount = 0 AND status = 'open'
+    ''');
   }
 
   Future<bool> _hasColumn(Database db, String table, String column) async {

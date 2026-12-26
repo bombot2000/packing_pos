@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:sqflite/sqflite.dart' show Transaction;
+
 import '../database/packing_database.dart';
 import 'packing_backup_validator.dart';
 
@@ -245,6 +247,7 @@ class PackingTransactionRepository {
     if (discountAmount < 0 || discountAmount > subtotal) {
       throw ArgumentError('Diskon nota tidak boleh melebihi subtotal pekerjaan.');
     }
+    final status = subtotal == discountAmount ? 'completed' : 'open';
     final db = await _database.database;
     final now = DateTime.now().toUtc().toIso8601String();
     return db.transaction((txn) async {
@@ -256,7 +259,7 @@ class PackingTransactionRepository {
         'total_amount': subtotal - discountAmount,
         'discount_amount': discountAmount,
         'paid_amount': 0,
-        'status': 'open',
+        'status': status,
         'note': note.trim(),
         'created_at': now,
         'updated_at': now,
@@ -283,7 +286,7 @@ class PackingTransactionRepository {
           'overhead_cost': draft.overheadCost,
           'selling_price': draft.sellingPrice * draft.quantity,
           'paid_amount': 0,
-          'status': 'open',
+          'status': status,
           'note': draft.note.trim(),
           'created_at': now,
           'updated_at': now,
@@ -326,6 +329,7 @@ class PackingTransactionRepository {
     if (discountAmount < 0 || discountAmount > subtotal) {
       throw ArgumentError('Diskon nota tidak boleh melebihi subtotal pekerjaan.');
     }
+    final status = subtotal == discountAmount ? 'completed' : 'open';
     final db = await _database.database;
     final now = DateTime.now().toUtc().toIso8601String();
     await db.transaction((txn) async {
@@ -349,6 +353,7 @@ class PackingTransactionRepository {
       }
       await txn.delete('packing_transactions', where: 'receipt_id = ?', whereArgs: [receiptId]);
       await txn.update('packing_receipts', {
+        'status': status,
         'customer_name': customerName.trim().isNotEmpty ? customerName.trim() : drafts.first.customerName.trim(),
         'total_amount': subtotal - discountAmount,
         'discount_amount': discountAmount,
@@ -374,7 +379,7 @@ class PackingTransactionRepository {
           'overhead_cost': draft.overheadCost,
           'selling_price': draft.sellingPrice * draft.quantity,
           'paid_amount': 0,
-          'status': 'open',
+          'status': status,
           'note': draft.note.trim(),
           'created_at': now,
           'updated_at': now,
@@ -529,8 +534,32 @@ class PackingTransactionRepository {
     return rows.isEmpty ? null : rows.first;
   }
 
-  /// Cancels a whole receipt and all of its jobs atomically. History and
-  /// payment rows are kept; cancelled receipts are excluded from reports.
+  // v4 copied payments to the receipt ledger and retained the original rows.
+  // Match each copy once, including repeated payments with identical values.
+  Future<void> _verifyReceiptLedger(Transaction txn, int receiptId, int paid) async {
+    final unmatched = await txn.rawQuery('''
+      SELECT 1 FROM (
+        SELECT tp.amount, tp.payment_method, tp.created_at, 1 AS delta
+        FROM transaction_payments tp
+        JOIN packing_transactions pt ON pt.id = tp.transaction_id
+        WHERE pt.receipt_id = ?
+        UNION ALL
+        SELECT amount, payment_method, created_at, -1
+        FROM receipt_payments WHERE receipt_id = ?
+      )
+      GROUP BY amount, payment_method, created_at
+      HAVING SUM(delta) > 0 LIMIT 1
+    ''', [receiptId, receiptId]);
+    final rows = await txn.rawQuery('''
+      SELECT (SELECT COALESCE(SUM(amount), 0) FROM receipt_payments WHERE receipt_id = ?)
+           - (SELECT COALESCE(SUM(amount), 0) FROM payment_refunds WHERE receipt_id = ?) AS net
+    ''', [receiptId, receiptId]);
+    if (unmatched.isNotEmpty || rows.single['net'] != paid) {
+      throw StateError('Riwayat pembayaran dan refund nota tidak sinkron.');
+    }
+  }
+
+  /// Cancel the sale and its jobs while retaining all cash flows.
   Future<void> cancelReceipt({required int receiptId, required String reason}) async {
     final cleanReason = reason.trim();
     if (cleanReason.isEmpty) throw ArgumentError('Alasan pembatalan wajib diisi.');
@@ -542,23 +571,8 @@ class PackingTransactionRepository {
       final receipt = rows.first;
       if (receipt['status'] == 'cancelled') throw StateError('Nota sudah dibatalkan.');
       final paidAmount = (receipt['paid_amount'] as num).toInt();
-      final legacyPayments = await txn.rawQuery(
-        'SELECT tp.id FROM transaction_payments tp '
-        'INNER JOIN packing_transactions pt ON pt.id = tp.transaction_id '
-        'WHERE pt.receipt_id = ? LIMIT 1',
-        [receiptId],
-      );
-      final grossRows = await txn.rawQuery(
-        'SELECT COALESCE(SUM(amount), 0) AS total FROM receipt_payments WHERE receipt_id = ?',
-        [receiptId],
-      );
-      final refundRows = await txn.rawQuery(
-        'SELECT COALESCE(SUM(amount), 0) AS total FROM payment_refunds WHERE receipt_id = ?',
-        [receiptId],
-      );
-      final grossPaid = (grossRows.first['total'] as num).toInt();
-      final refunded = (refundRows.first['total'] as num).toInt();
-      if (paidAmount > 0 || grossPaid != refunded || legacyPayments.isNotEmpty) {
+      await _verifyReceiptLedger(txn, receiptId, paidAmount);
+      if (paidAmount > 0) {
         throw StateError(
           'Nota sudah memiliki pembayaran. Catat pengembalian dana melalui prosedur refund sebelum pembatalan.',
         );
@@ -637,20 +651,8 @@ class PackingTransactionRepository {
         'SELECT COALESCE(SUM(amount), 0) AS total FROM payment_refunds WHERE receipt_payment_id = ?',
         [receiptPaymentId],
       );
-      final grossRows = await txn.rawQuery(
-        'SELECT COALESCE(SUM(amount), 0) AS total FROM receipt_payments WHERE receipt_id = ?',
-        [receiptId],
-      );
-      final refundRows = await txn.rawQuery(
-        'SELECT COALESCE(SUM(amount), 0) AS total FROM payment_refunds WHERE receipt_id = ?',
-        [receiptId],
-      );
-      final grossPaid = (grossRows.first['total'] as num).toInt();
-      final refundedBefore = (refundRows.first['total'] as num).toInt();
-      final netBefore = grossPaid - refundedBefore;
-      if (netBefore != (receipt['paid_amount'] as num).toInt()) {
-        throw StateError('Saldo pembayaran nota tidak sinkron. Refund ditahan agar riwayat tidak rusak.');
-      }
+      final netBefore = (receipt['paid_amount'] as num).toInt();
+      await _verifyReceiptLedger(txn, receiptId, netBefore);
       final refundable = sourceAmount - (previousRefunds.first['total'] as num).toInt();
       if (refundable <= 0) {
         throw StateError('Pembayaran sumber sudah dikembalikan seluruhnya.');
@@ -718,28 +720,7 @@ class PackingTransactionRepository {
       if (receipt['status'] == 'cancelled') throw StateError('Nota yang dibatalkan tidak dapat dibayar.');
       final total = (receipt['total_amount'] as num).toInt();
       final paid = (receipt['paid_amount'] as num).toInt();
-      final receiptLedger = await txn.rawQuery(
-        'SELECT COALESCE(SUM(amount), 0) AS total FROM receipt_payments WHERE receipt_id = ?',
-        [receiptId],
-      );
-      final legacyLedger = await txn.rawQuery(
-        'SELECT COALESCE(SUM(tp.amount), 0) AS total FROM transaction_payments tp '
-        'INNER JOIN packing_transactions pt ON pt.id = tp.transaction_id '
-        'WHERE pt.receipt_id = ?',
-        [receiptId],
-      );
-      final ledgerPaid = (receiptLedger.first['total'] as num).toInt();
-      final legacyPaid = (legacyLedger.first['total'] as num).toInt();
-      final refundLedger = await txn.rawQuery(
-        'SELECT COALESCE(SUM(amount), 0) AS total FROM payment_refunds WHERE receipt_id = ?',
-        [receiptId],
-      );
-      final refunded = (refundLedger.first['total'] as num).toInt();
-      if (legacyPaid > 0 || ledgerPaid - refunded != paid) {
-        throw StateError(
-          'Riwayat pembayaran nota tidak sinkron. Pembayaran baru ditahan agar tidak terjadi pencatatan ganda.',
-        );
-      }
+      await _verifyReceiptLedger(txn, receiptId, paid);
       if (paid > 0) throw StateError('Nota ini sudah memiliki pembayaran.');
       if (amount != total) throw ArgumentError('Pembayaran harus sama dengan total nota ($total).');
       if (normalizedPaymentMethod == 'cash') {
@@ -786,28 +767,7 @@ class PackingTransactionRepository {
       }
       final total = (receipt['total_amount'] as num).toInt();
       final paid = (receipt['paid_amount'] as num).toInt();
-      final receiptLedger = await txn.rawQuery(
-        'SELECT COALESCE(SUM(amount), 0) AS total FROM receipt_payments WHERE receipt_id = ?',
-        [receiptId],
-      );
-      final legacyLedger = await txn.rawQuery(
-        'SELECT COALESCE(SUM(tp.amount), 0) AS total FROM transaction_payments tp '
-        'INNER JOIN packing_transactions pt ON pt.id = tp.transaction_id '
-        'WHERE pt.receipt_id = ?',
-        [receiptId],
-      );
-      final ledgerPaid = (receiptLedger.first['total'] as num).toInt();
-      final legacyPaid = (legacyLedger.first['total'] as num).toInt();
-      final refundLedger = await txn.rawQuery(
-        'SELECT COALESCE(SUM(amount), 0) AS total FROM payment_refunds WHERE receipt_id = ?',
-        [receiptId],
-      );
-      final refunded = (refundLedger.first['total'] as num).toInt();
-      if (legacyPaid > 0 || ledgerPaid - refunded != paid) {
-        throw StateError(
-          'Riwayat pembayaran dan refund nota tidak sinkron. Pembayaran baru ditahan agar saldo tidak keliru.',
-        );
-      }
+      await _verifyReceiptLedger(txn, receiptId, paid);
       final remaining = total - paid;
       if (remaining <= 0) throw StateError('Nota sudah lunas.');
       if (amount > remaining) {
@@ -1243,7 +1203,7 @@ class PackingTransactionRepository {
         FROM receipt_payments
         INNER JOIN packing_receipts
           ON packing_receipts.id = receipt_payments.receipt_id
-        WHERE packing_receipts.status != 'cancelled'$paymentDateFilter
+        WHERE 1 = 1$paymentDateFilter
         GROUP BY LOWER(TRIM(receipt_payments.payment_method))
         UNION ALL
         SELECT LOWER(TRIM(payment_refunds.refund_method)) AS payment_method,
@@ -1252,7 +1212,7 @@ class PackingTransactionRepository {
         FROM payment_refunds
         INNER JOIN packing_receipts
           ON packing_receipts.id = payment_refunds.receipt_id
-        WHERE packing_receipts.status != 'cancelled'$refundDateFilter
+        WHERE 1 = 1$refundDateFilter
         GROUP BY LOWER(TRIM(payment_refunds.refund_method))
       )
       GROUP BY payment_method
@@ -1328,6 +1288,7 @@ class PackingTransactionRepository {
       for (final row in data['packing_transactions']!) {
         await txn.insert('packing_transactions', row);
       }
+      await PackingDatabase.completeZeroBalanceReceipts(txn);
       for (final row in data['receipt_payments']!) { await txn.insert('receipt_payments', row); }
       for (final row in data['payment_refunds'] ?? const <Map<String, Object?>>[]) { await txn.insert('payment_refunds', row); }
       for (final row in data['transaction_materials']!) {

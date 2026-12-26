@@ -9,19 +9,21 @@ import '../../core/format/money_input.dart';
 import '../../core/format/rupiah.dart';
 import 'packing_calculator_screen.dart';
 import 'printer_settings_screen.dart';
+import '../../data/database/packing_database.dart';
 import '../../data/repositories/packing_transaction_repository.dart';
 import '../../services/packing_receipt_printer.dart';
 import '../../data/repositories/packing_identity_repository.dart';
 
 class PackingReceiptDetailScreen extends StatefulWidget {
-  const PackingReceiptDetailScreen({super.key, required this.receiptId});
+  const PackingReceiptDetailScreen({super.key, required this.receiptId, this.database});
   final int receiptId;
+  final PackingDatabase? database;
   @override
   State<PackingReceiptDetailScreen> createState() => _PackingReceiptDetailScreenState();
 }
 
 class _PackingReceiptDetailScreenState extends State<PackingReceiptDetailScreen> {
-  final _repo = PackingTransactionRepository();
+  late final _repo = PackingTransactionRepository(database: widget.database);
   final _amount = TextEditingController();
   final _note = TextEditingController();
   final _received = TextEditingController();
@@ -41,7 +43,7 @@ class _PackingReceiptDetailScreenState extends State<PackingReceiptDetailScreen>
 
   Future<void> _load() async {
     try {
-      final identity = await PackingIdentityRepository().getSettings();
+      final identity = await PackingIdentityRepository(database: widget.database).getSettings();
       final receipt = await _repo.findReceiptById(widget.receiptId);
       if (receipt == null) throw StateError('Nota tidak ditemukan.');
       final jobs = await _repo.jobsForReceipt(widget.receiptId);
@@ -293,15 +295,12 @@ class _PackingReceiptDetailScreenState extends State<PackingReceiptDetailScreen>
   Future<void> _cancel() async {
     if (_busy || _receipt == null) return;
     final reason = TextEditingController();
-    final paid = (_receipt!['paid_amount'] as num).toInt();
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) => AlertDialog(
         title: const Text('Batalkan nota?'),
         content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(paid > 0
-              ? 'Nota sudah dibayar ${_money(paid)}. Pengembalian uang harus dilakukan manual. Nota batal tidak dihitung di laporan.'
-              : 'Nota batal tidak dihitung di laporan dan tidak dapat dipulihkan.'),
+          const Text('Nota yang dibatalkan tidak dapat dipulihkan. Penjualan akan dikeluarkan dari laporan. Riwayat pembayaran dan refund tetap tersimpan.'),
           const SizedBox(height: 12),
           TextField(controller: reason, autofocus: true, onChanged: (_) => setLocal(() {}),
             decoration: const InputDecoration(labelText: 'Alasan pembatalan (wajib)', border: OutlineInputBorder())),
@@ -336,7 +335,7 @@ class _PackingReceiptDetailScreenState extends State<PackingReceiptDetailScreen>
         IconButton(tooltip: 'Bagikan nota', onPressed: _busy ? null : _shareReceipt, icon: const Icon(Icons.share_outlined)),
         if (status == 'open' && paid == 0 && _payments.isEmpty)
           IconButton(tooltip: 'Edit nota', onPressed: _busy ? null : _editReceipt, icon: const Icon(Icons.edit_outlined)),
-        if (status == 'open' && paid == 0 && _payments.isEmpty)
+        if (status == 'open' && paid == 0)
           IconButton(tooltip: 'Batalkan nota', onPressed: _busy ? null : _cancel, icon: const Icon(Icons.cancel_outlined)),
       ]),
       body: ListView(padding: const EdgeInsets.all(16), children: [

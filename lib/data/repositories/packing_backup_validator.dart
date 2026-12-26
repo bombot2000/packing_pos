@@ -129,6 +129,9 @@ class PackingBackupValidator {
           'Riwayat pembayaran transaksi ${entry.key} tidak cocok dengan paid_amount.',
         );
       }
+      // After migration the job retains its original paid_amount, while
+      // settlement and refunds change the status of the whole receipt.
+      if (version >= 4) continue;
       final status = transaction['status'];
       final total = _int(transaction['selling_price'], 'selling_price');
       if (status == 'completed' && paidAmount != total) {
@@ -178,6 +181,9 @@ class PackingBackupValidator {
     for (final tx in data['packing_transactions']!) {
       final rid = _positiveInt(tx['receipt_id'], 'ID nota pekerjaan');
       if (!headerMap.containsKey(rid)) throw const FormatException('Pekerjaan merujuk nota yang tidak ada.');
+      if (paymentTotals.containsKey(tx['id']) && tx['status'] != headerMap[rid]!['status']) {
+        throw const FormatException('Status pekerjaan lama tidak cocok dengan nota.');
+      }
       sums[rid] = (sums[rid] ?? 0) + _int(tx['selling_price'], 'Harga pekerjaan');
     }
     for (final e in headerMap.entries) {

@@ -23,8 +23,8 @@ Aplikasi mendukung transaksi ongkos jasa packing manual dan halaman estimasi bia
 ## Database dan keamanan data
 
 - Database lokal: `packing_pos.db`.
-- Schema saat ini versi 9.
-- Riwayat migrasi: v2 alasan pembatalan; v3 master jenis pekerjaan; v4 nota induk dan pembayaran tingkat nota; v5 kuantitas, harga satuan, dan diskon; v6 master pelanggan; v7 kas harian dan pengeluaran; v8 ledger pengembalian dana; v9 riwayat audit tutup/buka kembali kas.
+- Skema database versi 10. Format backup tetap versi 9.
+- Riwayat migrasi: v2 alasan pembatalan; v3 master jenis pekerjaan; v4 nota induk dan pembayaran tingkat nota; v5 kuantitas, harga satuan, dan diskon; v6 master pelanggan; v7 kas harian dan pengeluaran; v8 ledger pengembalian dana; v9 riwayat audit tutup/buka kembali kas, v10 penyesuaian status nota bernilai nol menjadi lunas tanpa pembayaran.
 - Migrasi database dilakukan bertahap melalui `onUpgrade`; jangan menghapus database aplikasi saat memperbarui.
 - Restore backup mengganti data lokal setelah konfirmasi. Validasi dilakukan sebelum pemulihan dan proses restore menggunakan transaksi agar kegagalan tidak meninggalkan pemulihan setengah jalan.
 - Harga dan nama bahan pada transaksi lama disimpan sebagai snapshot agar perubahan master tidak mengubah catatan historis.
